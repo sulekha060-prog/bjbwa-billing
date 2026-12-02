@@ -1096,8 +1096,36 @@ async function handleLedgerImport(event) {
     const file = event.target.files[0];
     if (!file) return;
 
-    alert("💡 To import from Excel or CSV, ensure your file columns match the standard ledger columns.");
-    // Can be expanded to upload to an import endpoint
+    if (!state.isAdmin) {
+        event.target.value = "";
+        openAdminLoginModal("Admin Login Required: Please log in as Admin to import ledger records.");
+        return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("mode", state.mode);
+
+    showLoading("📥 Importing Ledger File...", `Validating and importing ${file.name} (${state.mode})...`, "📥");
+
+    try {
+        const res = await authFetch("/api/ledger/import", {
+            method: "POST",
+            body: formData
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            alert("❌ Import failed: " + (data.detail || "Unknown error"));
+            return;
+        }
+        await loadLedgerData();
+        alert(`✅ Import complete!\n\nAdded: ${data.added_count} new record(s)\nSkipped (already in ledger): ${data.skipped_count}`);
+    } catch (e) {
+        alert("❌ Import error: " + e.message);
+    } finally {
+        event.target.value = "";
+        hideLoading();
+    }
 }
 
 // Print Statements

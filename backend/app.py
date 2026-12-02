@@ -573,6 +573,82 @@ def delete_ledger_rows(req: DeleteRowsRequest, _: bool = Depends(verify_admin)):
     sheets_mgr.save_records(mode, new_records)
     return {"status": "ok", "deleted_count": len(records) - len(new_records)}
 
+@app.post("/api/ledger/import")
+async def import_ledger_file(
+    file: UploadFile = File(...),
+    mode: str = Form("COMMERCIAL"),
+    _: bool = Depends(verify_admin)
+):
+    mode_upper = mode.upper()
+    required_cols = core.COMMERCIAL_COLUMNS if mode_upper == "COMMERCIAL" else core.DOMESTIC_COLUMNS
+    content = await file.read()
+    fname = (file.filename or "").lower()
+
+    try:
+        if fname.endswith(".csv"):
+            df = pd.read_csv(io.BytesIO(content))
+        elif fname.endswith((".xlsx", ".xls")):
+            df = pd.read_excel(io.BytesIO(content))
+        else:
+            raise HTTPException(status_code=400, detail="Unsupported file format. Please upload a .csv or .xlsx file.")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read file: {str(e)}")
+
+    df.columns = [str(c).strip() for c in df.columns]
+    missing = [c for c in required_cols if c not in df.columns]
+    if missing:
+        hint = ""
+        if mode_upper == "COMMERCIAL" and "Common_Area_Units" in df.columns:
+            hint = " (This looks like a DOMESTIC file — switch to Domestic mode before importing.)"
+        elif mode_upper == "DOMESTIC" and "Water_Charges_Rs" in df.columns:
+            hint = " (This looks like a COMMERCIAL file — switch to Commercial mode before importing.)"
+        raise HTTPException(
+            status_code=400,
+            detail=f"Missing required {mode_upper} columns: {', '.join(missing)}{hint}"
+        )
+
+    df = df.copy()
+    if "Payment_Date" in df.columns:
+        df["Payment_Date"] = df["Payment_Date"].fillna("").astype(str).replace("nan", "")
+    df = sheets_mgr._sanitize_records(df, required_cols)
+    imported_records = df.to_dict(orient="records")
+
+    existing_records = sheets_mgr.load_records(mode_upper)
+    existing_keys = {
+        (
+            str(r.get("Flat_No", "")).strip(),
+            str(r.get("Due_Month", "")).strip().upper(),
+            str(r.get("Billing_Year", "")).strip()
+        )
+        for r in existing_records
+    }
+
+    new_records = []
+    skipped = 0
+    for rec in imported_records:
+        key = (
+            str(rec.get("Flat_No", "")).strip(),
+            str(rec.get("Due_Month", "")).strip().upper(),
+            str(rec.get("Billing_Year", "")).strip()
+        )
+        if key in existing_keys:
+            skipped += 1
+            continue
+        existing_keys.add(key)
+        new_records.append(rec)
+
+    if new_records:
+        sheets_mgr.append_records(mode_upper, new_records)
+
+    return {
+        "status": "ok",
+        "added_count": len(new_records),
+        "skipped_count": skipped,
+        "total_rows_in_file": len(imported_records)
+    }
+
 # ----------------- DUES MANAGEMENT -----------------
 
 @app.get("/api/dues")
