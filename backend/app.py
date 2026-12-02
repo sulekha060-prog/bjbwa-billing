@@ -98,9 +98,11 @@ def get_domestic_config():
     return load_json("domestic_config.json", core.DEFAULT_DOMESTIC_CONFIG)
 
 def get_rpu_rates():
+    sheets_mgr.refresh_config_if_stale(ttl=120)
     return load_json("billing_rpu_rates.json", {"domestic": core.RATE_DOMESTIC, "commercial": core.RATE_COMMERCIAL})
 
 def get_notices_text():
+    sheets_mgr.refresh_config_if_stale(ttl=120)
     data = load_json("invoice_notices.json", {"notice_text": core.DEFAULT_NOTICE_TEXT})
     return data.get("notice_text", core.DEFAULT_NOTICE_TEXT)
 
@@ -228,8 +230,12 @@ def save_notice(req: SaveNoticeRequest, _: bool = Depends(verify_admin)):
     # 1. Write to local disk (fast, immediate)
     save_json("invoice_notices.json", {"notice_text": clean_text})
     # 2. Persist to Google Sheets so it survives Render ephemeral restarts
-    sheets_mgr.save_app_config("invoice_notice_text", clean_text)
-    return {"status": "ok", "notice_text": clean_text}
+    sheets_mgr.save_app_config("invoice_notice_text", clean_text, sync_background=False)
+    return {
+        "status": "ok",
+        "notice_text": clean_text,
+        "apps_script_needs_update": sheets_mgr.apps_script_needs_update
+    }
 
 # ----------------- UPLOAD & PROCESS -----------------
 

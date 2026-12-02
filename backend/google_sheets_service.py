@@ -9,6 +9,7 @@ High-performance persistence engine:
 
 import os
 import json
+import time
 import threading
 import requests
 import pandas as pd
@@ -39,6 +40,9 @@ class GoogleSheetsManager:
         self.is_syncing = False
         self.last_sync_time = None
         self.last_sync_error = None
+        self.apps_script_needs_update = False
+        self._startup_done = threading.Event()
+        self._last_pull_times = {}
 
         # 1. Initialize local file if needed
         self._init_local_store_if_needed()
@@ -49,16 +53,14 @@ class GoogleSheetsManager:
         # 3. Connect to Google Sheets
         self.try_connect_google_sheets()
 
-        # 4. On cloud deployments (ephemeral filesystem), the local store starts
-        #    empty after every restart. Pull fresh data from Google Sheets in the
-        #    background so the cache is populated from the authoritative source.
-        local_empty = (
-            not self._memory_cache.get("Maintenance bill") and
-            not self._memory_cache.get("Domestic Maintenance bill")
-        )
-        if self.is_connected and local_empty:
+        # 4. Always pull fresh data and app config from Google Sheets on startup
+        #    when connected, so ephemeral restarts (e.g. Render) or direct Sheet
+        #    edits never leave stale cached records or default notices.
+        if self.is_connected:
             t = threading.Thread(target=self._startup_pull, daemon=True)
             t.start()
+        else:
+            self._startup_done.set()
 
     def _load_config(self):
         if os.path.exists(SHEETS_CONFIG_FILE):
@@ -126,6 +128,20 @@ class GoogleSheetsManager:
         df.loc[df['Actual_Due_Rs'].eq(0), 'Payment_Status'] = 'PAID'
         return df[required_columns]
 
+    def wait_for_startup(self, timeout=8.0):
+        """Waits briefly for the initial Google Sheets pull to complete."""
+        if self.is_connected and not self._startup_done.is_set():
+            self._startup_done.wait(timeout=timeout)
+
+    def refresh_config_if_stale(self, ttl=120):
+        """Refreshes app config from Google Sheets if older than ttl seconds."""
+        if not self.is_connected or self.connection_type != "apps_script":
+            return
+        self.wait_for_startup(timeout=8.0)
+        last_cfg = self._last_pull_times.get("CONFIG", 0)
+        if time.time() - last_cfg > ttl:
+            self._pull_app_config_to_disk()
+
     def _startup_pull(self):
         """
         Background startup task: pulls all records AND app config from Google Sheets
@@ -133,11 +149,11 @@ class GoogleSheetsManager:
         in-memory cache, local store, and config files are all restored from the
         authoritative source in Google Sheets.
         """
-        print("[BJBWA] Ephemeral filesystem detected – pulling fresh data from Google Sheets on startup...")
+        print("[BJBWA] Pulling fresh data and config from Google Sheets on startup...")
         try:
             # 1. Restore billing records
             for mode in ["COMMERCIAL", "DOMESTIC"]:
-                self.load_records(mode, force_refresh=True)
+                self.load_records(mode, force_refresh=True, _from_startup=True)
 
             # 2. Restore all app config (invoice notice, RPU rates, flat configs)
             self._pull_app_config_to_disk()
@@ -146,6 +162,8 @@ class GoogleSheetsManager:
             print("[BJBWA] Startup pull complete. Records and config restored from Google Sheets.")
         except Exception as e:
             print(f"[BJBWA] Startup pull failed: {e}")
+        finally:
+            self._startup_done.set()
 
     def _pull_app_config_to_disk(self):
         """
@@ -166,6 +184,13 @@ class GoogleSheetsManager:
             if data.get("status") != "ok":
                 return
 
+            if "config" not in data:
+                self.apps_script_needs_update = True
+                print("[BJBWA] Apps Script returned records instead of config for mode=CONFIG. Please redeploy google_apps_script.js.")
+                return
+
+            self.apps_script_needs_update = False
+            self._last_pull_times["CONFIG"] = time.time()
             cfg_map = data.get("config", {})
             if not cfg_map:
                 return
@@ -228,11 +253,18 @@ class GoogleSheetsManager:
         def _push():
             try:
                 url = self.config.get("apps_script_url")
-                requests.post(url, json={
+                res = requests.post(url, json={
                     "action": "saveConfig",
                     "key": key,
                     "value": value
                 }, timeout=15)
+                if res.status_code == 200:
+                    resp_data = res.json()
+                    if resp_data.get("status") != "ok":
+                        self.apps_script_needs_update = True
+                        print(f"[BJBWA] save_app_config rejected ({key}): {resp_data.get('message')}")
+                    else:
+                        self._last_pull_times["CONFIG"] = time.time()
             except Exception as e:
                 print(f"[BJBWA] save_app_config warning ({key}): {e}")
 
@@ -323,6 +355,8 @@ class GoogleSheetsManager:
         """Returns the current connection status and statistics instantly from memory."""
         if retest:
             self.try_connect_google_sheets()
+        else:
+            self.wait_for_startup(timeout=8.0)
 
         with self._lock:
             comm_count = len(self._memory_cache.get("Maintenance bill", []))
@@ -348,7 +382,8 @@ class GoogleSheetsManager:
             "mode": mode_str,
             "is_syncing": self.is_syncing,
             "last_sync_time": self.last_sync_time,
-            "last_sync_error": self.last_sync_error
+            "last_sync_error": self.last_sync_error,
+            "apps_script_needs_update": self.apps_script_needs_update
         }
 
     def _read_local_store(self):
@@ -373,22 +408,27 @@ class GoogleSheetsManager:
     def get_columns_for_mode(self, mode):
         return COMMERCIAL_COLUMNS if str(mode).upper() == "COMMERCIAL" else DOMESTIC_COLUMNS
 
-    def load_records(self, mode, force_refresh=False):
+    def load_records(self, mode, force_refresh=False, _from_startup=False):
         """
         Loads records for COMMERCIAL or DOMESTIC.
-        Ultra-fast: serves immediately from RAM memory cache (0ms).
-        Only contacts remote Google Sheets if force_refresh is True or cache is empty.
+        Ultra-fast: serves immediately from RAM memory cache (0ms) when fresh.
+        Pulls from Google Sheets on startup, on force_refresh, or when cache TTL (120s) expires.
         """
+        if not _from_startup:
+            self.wait_for_startup(timeout=8.0)
+
         sheet_name = self.get_sheet_name_for_mode(mode)
         cols = self.get_columns_for_mode(mode)
 
-        # 1. If we have records in memory and force_refresh is False, return immediately
+        # 1. If we have records in memory and cache is fresh (or currently syncing), return immediately
         with self._lock:
             cached = self._memory_cache.get(sheet_name)
-            if cached and not force_refresh:
+            last_pull = self._last_pull_times.get(sheet_name, 0)
+            is_stale = self.is_connected and not self.is_syncing and (time.time() - last_pull > 120)
+            if cached and not force_refresh and not is_stale:
                 return [r.copy() for r in cached]
 
-        # 2. If force_refresh or memory cache is empty, fetch from remote
+        # 2. If force_refresh, stale, or memory cache is empty, fetch from remote
         if self.is_connected and self.connection_type == "apps_script":
             try:
                 url = self.config.get("apps_script_url")
@@ -401,6 +441,7 @@ class GoogleSheetsManager:
                             # Empty sheet — update cache so we don't re-fetch on next call
                             with self._lock:
                                 self._memory_cache[sheet_name] = []
+                                self._last_pull_times[sheet_name] = time.time()
                                 self._write_local_store(self._memory_cache)
                             return []
                         df = pd.DataFrame(raw_records)
@@ -408,6 +449,7 @@ class GoogleSheetsManager:
                         records = df.to_dict(orient="records")
                         with self._lock:
                             self._memory_cache[sheet_name] = records
+                            self._last_pull_times[sheet_name] = time.time()
                             self._write_local_store(self._memory_cache)
                         return [r.copy() for r in records]
             except Exception as e:
@@ -422,6 +464,7 @@ class GoogleSheetsManager:
                 records = df.to_dict(orient="records")
                 with self._lock:
                     self._memory_cache[sheet_name] = records
+                    self._last_pull_times[sheet_name] = time.time()
                     self._write_local_store(self._memory_cache)
                 return [r.copy() for r in records]
             except Exception as e:
@@ -453,6 +496,7 @@ class GoogleSheetsManager:
         # 1. Update in-memory cache and write to disk store instantly
         with self._lock:
             self._memory_cache[sheet_name] = clean_records
+            self._last_pull_times[sheet_name] = time.time()
             self._write_local_store(self._memory_cache)
 
         # 2. Background sync to Google Sheets if connected

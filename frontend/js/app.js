@@ -1550,7 +1550,12 @@ async function saveGlobalNoticeText() {
         });
 
         if (res.ok) {
-            alert("✅ Notice guidelines saved permanently!");
+            const data = await res.json();
+            if (data.apps_script_needs_update) {
+                alert("⚠️ Notice saved locally, but your Google Apps Script deployment is outdated and cannot save notices to Google Sheets yet.\n\nPlease open your Google Sheet → Extensions → Apps Script, paste the latest code from 'Google Sheets [⚙️ Settings]', and Deploy → Manage deployments → New version.");
+            } else {
+                alert("✅ Notice guidelines saved permanently to Google Sheets!");
+            }
         }
     } catch (e) {
         alert("❌ Error saving notices: " + e.message);
